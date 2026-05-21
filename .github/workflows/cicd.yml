@@ -1,0 +1,86 @@
+name: CI/CD Tienda Perritos - DB
+
+on:
+  push:
+    branches: [ "deploy" ]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: tienda-db
+
+jobs:
+  build-push-deploy:
+    name: Build, push y deploy a EC2-db
+    runs-on: ubuntu-latest
+
+    steps:
+      # ---------------------------------------------------------
+      # 1) Checkout
+      # ---------------------------------------------------------
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      # ---------------------------------------------------------
+      # 2) Credenciales AWS (Learner Lab → temporales 4h)
+      # ---------------------------------------------------------
+      - name: Configurar credenciales AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token:     ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      # ---------------------------------------------------------
+      # 3) Login ECR (runner)
+      # ---------------------------------------------------------
+      - name: Login Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ---------------------------------------------------------
+      # 4) Build + push (tag latest y SHA para rollback)
+      # ---------------------------------------------------------
+      - name: Build & push imagen DB
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+        run: |
+          IMAGE_URI="${REGISTRY}/${ECR_REPOSITORY}"
+          docker build -t "${IMAGE_URI}:latest" -t "${IMAGE_URI}:${GITHUB_SHA::7}" .
+          docker push "${IMAGE_URI}:latest"
+          docker push "${IMAGE_URI}:${GITHUB_SHA::7}"
+          echo "IMAGE_URI=${IMAGE_URI}" >> $GITHUB_ENV
+
+      # ---------------------------------------------------------
+      # 5) Deploy via SSM Run Command (sin abrir puerto SSH).
+      # El script se envía como heredoc al EC2 destino.
+      # El EC2 debe tener LabRole con permisos ECR + SSM agente activo.
+      # ---------------------------------------------------------
+      - name: Deploy a EC2-db via SSM
+        env:
+          REGISTRY:        ${{ steps.ecr-login.outputs.registry }}
+          INSTANCE_ID:     ${{ secrets.EC2_DB_INSTANCE_ID }}
+          MYSQL_ROOT_PWD:  ${{ secrets.MYSQL_ROOT_PASSWORD }}
+          MYSQL_DB:        ${{ secrets.MYSQL_DATABASE }}
+          MYSQL_USER:      ${{ secrets.MYSQL_USER }}
+          MYSQL_PWD:       ${{ secrets.MYSQL_PASSWORD }}
+        run: |
+          cat > /tmp/cmd.json <<EOF
+          {
+            "commands": [
+              "set -eu",
+              "aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${REGISTRY}",
+              "docker pull ${REGISTRY}/${ECR_REPOSITORY}:latest",
+              "docker rm -f tienda-db || true",
+              "docker volume create dbdata || true",
+              "docker run -d --name tienda-db --restart unless-stopped -p 3306:3306 -v dbdata:/var/lib/mysql -e MYSQL_ROOT_PASSWORD='${MYSQL_ROOT_PWD}' -e MYSQL_DATABASE='${MYSQL_DB}' -e MYSQL_USER='${MYSQL_USER}' -e MYSQL_PASSWORD='${MYSQL_PWD}' ${REGISTRY}/${ECR_REPOSITORY}:latest",
+              "docker image prune -f"
+            ]
+          }
+          EOF
+          aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy tienda-db ${GITHUB_SHA::7}" \
+            --parameters file:///tmp/cmd.json \
+            --output text

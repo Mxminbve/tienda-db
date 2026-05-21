@@ -1,0 +1,45 @@
+# ============================================================
+# docker-compose.yml  - tienda-db
+# Permite levantar el servicio de BD de forma independiente
+# para desarrollo local. En EC2-db este compose también puede
+# usarse, pero el workflow CI/CD lanza el contenedor con
+# `docker run` por simplicidad operacional (un solo servicio).
+# ============================================================
+services:
+  db:
+    build: .
+    image: tienda-db:local
+    container_name: tienda-db
+    restart: unless-stopped
+    environment:
+      # ESTAS VARIABLES NO SE COMMITEAN. En local, definir en .env
+      # En EC2 se pasan por el workflow vía `docker run -e ...`
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE:      ${MYSQL_DATABASE:-tienda_perritos}
+      MYSQL_USER:          ${MYSQL_USER:-alumno}
+      MYSQL_PASSWORD:      ${MYSQL_PASSWORD}
+    ports:
+      - "3306:3306"
+    # ---------------------------------------------------------
+    # IE3 - Persistencia con named volume.
+    # Justificación de elección: named volume vs bind mount.
+    #   - named volume (dbdata): gestionado por Docker, portable,
+    #     sin dependencia de paths del host, permisos correctos
+    #     automáticos para el usuario mysql del contenedor.
+    #   - bind mount: ataría la persistencia a una ruta específica
+    #     del host (/opt/mysql-data) y daría problemas de permisos
+    #     en distintas distros.
+    # Se elige named volume por portabilidad y simplicidad.
+    # ---------------------------------------------------------
+    volumes:
+      - dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  dbdata:
+    driver: local
